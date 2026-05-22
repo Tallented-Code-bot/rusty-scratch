@@ -4,3 +4,4 @@ project.json
 output*
 *.ps1
 .vscode
+assets/
