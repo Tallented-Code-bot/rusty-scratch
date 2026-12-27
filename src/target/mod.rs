@@ -16,7 +16,7 @@ use glium::{
 };
 use glium_sdl2::DisplayBuild;
 use image::{GenericImageView, ImageBuffer, Rgba};
-use sdl2::{event::WindowEvent, keyboard::Keycode, libc::sleep, mouse::MouseButton, pixels::Color};
+use sdl2::{event::WindowEvent, keyboard::Keycode, mouse::MouseButton, pixels::Color};
 use std::{
     boxed::Box,
     collections::VecDeque,

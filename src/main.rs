@@ -68,7 +68,7 @@ fn parse_id(s: &str) -> Result<u64, ()> {
 /// let block_reference=make_blocks_lookup();
 ///
 /// // Now we can use the reference in other functions.
-/// follow_stack(block,block_id,block_reference);
+/// follow_stack(&block["next"], &blocks, &block_reference);
 /// ```
 fn make_blocks_lookup() -> HashMap<&'static str, &'static str> {
     let mut blocks: HashMap<&str, &str> = HashMap::new();
@@ -630,20 +630,8 @@ fn get_block(
             };
             function = function.replacen(input.0, input.1[1][1].as_str().unwrap(), 1);
         } else if input.1[1].is_string() {
-            // otherwise, it must be a substack.
-            // TODO get more than the first block
-
-            // Recursively follow the substack...
-            let subfunc = follow_stack(
-                (
-                    input.1[1].as_str().unwrap(), // The id of the block we want to go to
-                    &blocks[input.1[1].as_str().unwrap()], //The object corresponding to the id
-                ),
-                blocks,          // list of blocks
-                block_reference, //block reference
-            )?
-            .join("\n");
-            // ... and insert the subfunction in the main function variable.
+            // Recursively follow the substack and insert its generated code.
+            let subfunc = follow_stack(&input.1[1], blocks, block_reference)?.join("\n");
             function = function.replacen(input.0, &subfunc, 1);
         }
     }
@@ -703,32 +691,24 @@ fn get_block(
     Ok(function)
 }
 
-/// Follow a stack of scratch blocks.
+/// Follow a stack of Scratch blocks. A null ID ends the stack, even before
+/// the first block when a hat has no commands attached.
 fn follow_stack(
-    block: (&str, &JsonValue),
+    first_id: &JsonValue,
     blocks: &JsonValue,
     block_reference: &HashMap<&str, &str>,
 ) -> Result<Vec<String>, String> {
-    // Create a list of functions
-    let mut stack: Vec<String> = Vec::new();
-
-    let mut current_block = block;
-
-    loop {
-        // push the current block onto the stack.
-        stack.push(get_block(current_block, blocks, block_reference)?);
-
-        // If there is no next block, break out of the loop.
-        if current_block.1["next"].is_null() {
-            break;
-        }
-        current_block = (
-            current_block.1["next"].as_str().unwrap(),
-            &blocks[current_block.1["next"].as_str().unwrap()],
-        );
+    let mut stack = Vec::new();
+    let mut next = first_id;
+    while !next.is_null() {
+        let id = next.as_str().ok_or("Expected a block ID or null")?;
+        let block = &blocks[id];
+        stack.push(get_block((id, block), blocks, block_reference)?);
+        next = &block["next"];
     }
     Ok(stack)
 }
+
 fn handle_custom_block(
     block: (&str, &JsonValue),
     blocks: &JsonValue,
@@ -752,16 +732,9 @@ fn handle_custom_block(
         inputs.insert(id.to_string(), name.to_string());
     }
 
-    let mut function = follow_stack(
-        (
-            &block.1["next"].to_string(),
-            &blocks[block.1["next"].to_string()],
-        ),
-        blocks,
-        block_reference,
-    )
-    .ok()?
-    .join("\n");
+    let mut function = follow_stack(&block.1["next"], blocks, block_reference)
+        .ok()?
+        .join("\n");
 
     // If run without screen refresh is enabled, remove all
     // yields.
@@ -831,16 +804,7 @@ fn create_hat(
     // }
 
     // Get the contents of the stack
-    let contents = follow_stack(
-        (
-            &block.1["next"].to_string(),         // the ID of the next block
-            &blocks[block.1["next"].to_string()], // the next block
-        ),
-        blocks,
-        block_reference,
-    )?;
-
-    let mut function = contents.join("\n");
+    let mut function = follow_stack(&block.1["next"], blocks, block_reference)?.join("\n");
 
     let mut arguments = "".to_string();
 
@@ -1365,4 +1329,78 @@ fn get_project_details(id: u64) -> Result<JsonValue, Box<dyn Error>> {
     let response = ureq::get(&format!("https://api.scratch.mit.edu/projects/{}", id)).call()?;
     let json: JsonValue = json::parse(&response.into_string()?)?;
     Ok(json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lone_flag_hat_has_an_empty_body() {
+        let blocks = json::object! {
+            hat: { opcode: "event_whenflagclicked", topLevel: true, parent: null, next: null }
+        };
+        let (body, start, ..) = create_hat(
+            ("hat", &blocks["hat"]),
+            &blocks,
+            &make_blocks_lookup(),
+            "Stage".into(),
+        )
+        .unwrap();
+
+        assert!(body.is_empty());
+        assert_eq!(start, StartType::FlagClicked);
+    }
+
+    #[test]
+    fn empty_custom_block_still_generates_a_function() {
+        let blocks = json::object! {
+            hat: {
+                opcode: "procedures_definition", topLevel: true, parent: null, next: null,
+                inputs: { custom_block: [1, "prototype"] }
+            },
+            prototype: {
+                opcode: "procedures_prototype", topLevel: false, parent: "hat",
+                mutation: { proccode: "noop", argumentnames: "[]", argumentids: "[]" }
+            }
+        };
+
+        let code = create_all_hats(&blocks, &make_blocks_lookup(), "Stage".into()).unwrap();
+        assert!(code.contains("async fn stack_procedures_definition_noop("));
+    }
+
+    #[test]
+    fn null_and_the_block_id_named_null_are_distinct() {
+        let blocks = json::object! {
+            empty: { opcode: "event_whenflagclicked", topLevel: true, parent: null, next: null },
+            hat: { opcode: "event_whenflagclicked", topLevel: true, parent: null, next: "null" },
+            "null": { opcode: "looks_show", next: "hide" },
+            hide: { opcode: "looks_hide", next: null }
+        };
+        let lookup = make_blocks_lookup();
+        let (empty, ..) = create_hat(
+            ("empty", &blocks["empty"]),
+            &blocks,
+            &lookup,
+            "Sprite".into(),
+        )
+        .unwrap();
+        let (body, ..) =
+            create_hat(("hat", &blocks["hat"]), &blocks, &lookup, "Sprite".into()).unwrap();
+
+        assert!(empty.is_empty());
+        assert_eq!(
+            body,
+            [lookup["looks_show"], lookup["looks_hide"]].join("\n")
+        );
+    }
+
+    #[test]
+    fn missing_block_is_still_an_error() {
+        let blocks = json::object! {
+            hat: { opcode: "event_whenflagclicked", topLevel: true, parent: null, next: "missing" }
+        };
+
+        assert!(create_all_hats(&blocks, &make_blocks_lookup(), "Stage".into()).is_err());
+    }
 }
